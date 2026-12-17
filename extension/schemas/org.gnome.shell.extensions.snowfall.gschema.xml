@@ -98,7 +98,7 @@
 
     <key name="fps" type="i">
       <range min="15" max="60"/>
-      <default>30</default>
+      <default>60</default>
       <summary>Animation frame rate</summary>
     </key>
 
