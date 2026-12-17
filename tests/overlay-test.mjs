@@ -16,8 +16,20 @@ const dock = new (await import('./mocks.mjs')).St.Widget({ x: 491, y: 700, width
 M.Main.layoutManager._trackedActors = [{ actor: dock }];
 
 const ov = new Overlay(settings);
+M.uiGroup.add_child(M.globalMock.window_group);
+M.uiGroup.add_child(new M.St.Widget({ name: 'messageTray' }));
+const ov2 = new Overlay(settings);
+ov2.enable();
+{
+    const kids = M.uiGroup._children;
+    const iWg = kids.indexOf(M.globalMock.window_group), iRoot = kids.indexOf(ov2._root);
+    assert(iRoot === iWg + 1, 'overlay sits right above window_group, below the tray and top bar chrome');
+    assert(kids.indexOf(ov2._root) < kids.length - 1, 'something (notifications) is stacked above the snow');
+    ov2.disable();
+    assert(!M.uiGroup._children.includes(ov2._root), 'overlay removed from the group on disable');
+}
 ov.enable();
-assert(M.chrome.length === 1, 'overlay attached to uiGroup');
+assert(M.uiGroup._children.includes(ov._root), 'overlay attached to uiGroup');
 
 const run = n => { for (let i = 0; i < n; i++) if (!M.runNextTimer()) return i; return n; };
 run(30 * 60);
@@ -88,12 +100,44 @@ assert(ov._root.visible === false, 'overlay hidden in fullscreen');
 M.monitors[0].inFullscreen = false; run(2);
 assert(ov._root.visible === true, 'visible again after fullscreen');
 
+{
+    settings.set('behind-windows', false); run(3);
+    w1.win.x = 100; w1.win.y = 120; run(40);
+    const area = ov._pileAreas.get('w1')?.area;
+    assert(area, 'w1 has a drift area');
+    w1.win.x = 340; w1.win.y = 90;
+    M.globalMock.emit(M.globalMock.stage, 'before-update');
+    assert(area.x === 340 + 10 - 4, 'a frame hook moves the drift together with the window: x=' + area.x);
+    assert(area.y < 90 && area.y > 90 - 40, 'a frame hook moves the drift together with the window: y=' + area.y);
+    w1.win.x = 100; w1.win.y = 120; run(10);
+
+    M.Main.wm._workspaceAnimation = { _switchData: {} };
+    run(4);
+    assert(sim.piles.get('w1')?.hidden === true, 'drifts on windows are hidden while workspaces slide');
+    M.Main.wm._workspaceAnimation = { _switchData: null };
+    run(4);
+    assert(sim.piles.get('w1')?.hidden === false, 'drifts are back after the workspace switch');
+
+    w1.posOverride = [w1.win.x + 1500, w1.win.y];
+    run(4);
+    assert(sim.piles.get('w1')?.hidden === true, 'a window animated far from its frame hides its drift');
+    w1.posOverride = null;
+    run(4);
+
+    M.globalMock.emit(M.Main.overview, 'window-drag-begin');
+    run(2);
+    assert(ov._root.visible === false, 'the overlay steps aside while a window is dragged in the overview');
+    M.globalMock.emit(M.Main.overview, 'window-drag-end');
+    run(3);
+    assert(ov._root.visible === true, 'the overlay is back after the drop');
+}
+
 settings.set('enabled', false); run(3);
 assert(ov._root.visible === false && !M.timers.some(t => t.alive), 'disabled: no timers running');
 settings.set('enabled', true); run(3);
 assert(M.timers.some(t => t.alive), 'enabled: the loop resumed');
 
 ov.disable();
-assert(M.chrome.length === 0 && !M.timers.some(t => t.alive), 'disable() cleaned everything up');
+assert(!M.uiGroup._children.includes(ov._root) && !M.timers.some(t => t.alive), 'disable() cleaned everything up');
 console.log(`actors created ${M.stats.actorsCreated}, destroyed ${M.stats.actorsDestroyed}`);
 console.log('OK');

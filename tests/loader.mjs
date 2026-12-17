@@ -12,7 +12,7 @@ export async function load(url, ctx, next) {
     const gi = spec.match(/^gi:\/\/(\w+)/);
     let src;
     if (gi) src = `import * as M from '${mocks}'; export default M.${gi[1]};`;
-    else if (spec.endsWith('/ui/main.js')) src = `import {Main as M} from '${mocks}'; export const layoutManager = M.layoutManager, overview = M.overview;`;
+    else if (spec.endsWith('/ui/main.js')) src = `import {Main as M} from '${mocks}'; export const layoutManager = M.layoutManager, overview = M.overview, wm = M.wm;`;
     else src = 'export default class {}; export const Extension = class {};';
     return { format: 'module', source: src, shortCircuit: true };
 }
