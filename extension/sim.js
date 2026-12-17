@@ -148,7 +148,7 @@ export class SnowSim {
             if (sp > SHED_SPEED) this._shed(p, sp, dx / Math.max(dt, 0.001), dy / Math.max(dt, 0.001), dt);
         }
         const occl = s.occl ?? [];
-        if (!sameOccl(p.occl, occl) || p.hidden !== !!s.hidden || p.y !== s.y || p.x0 !== s.x0) p.dirty = true;
+        if (!sameOccl(p.occl, occl) || p.hidden !== !!s.hidden || (occl.length > 0 && p.x0 !== s.x0)) p.dirty = true;
         p.x0 = s.x0; p.x1 = s.x1; p.y = s.y;
         if (s.cap !== p.cap) {
             p.cap = s.cap;

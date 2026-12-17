@@ -74,7 +74,7 @@ export default class SnowfallPrefs extends ExtensionPreferences {
         const sys = new Adw.PreferencesPage({title: 'System', icon_name: 'preferences-system-symbolic'});
         const g4 = new Adw.PreferencesGroup({title: 'Behavior'});
         g4.add(switchRow(settings, 'cursor-interaction', 'Cursor plows snow', 'Move the mouse through a drift or through falling snow'));
-        g4.add(switchRow(settings, 'behind-windows', 'Snow behind windows', 'Otherwise snow falls on top of everything'));
+        g4.add(switchRow(settings, 'behind-windows', 'Snow behind windows', 'Otherwise snow falls over windows, under the top bar, menus and notifications'));
         g4.add(switchRow(settings, 'hide-on-fullscreen', 'Hide in fullscreen apps'));
         g4.add(spinRow(settings, 'fps', 'Frame rate', 15, 60, 5, 0, 'Higher is smoother but uses more CPU'));
         g4.add(switchRow(settings, 'show-indicator', 'Top bar icon'));

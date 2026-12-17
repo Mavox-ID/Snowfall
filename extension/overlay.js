@@ -10,6 +10,10 @@ const PAD = 4;
 const SINK = 3;
 const PAINT_S = 0.09;
 const DOCK_MEMORY_S = 90;
+const FALLBACK_MS = 120;
+const SURFACE_S = 0.03;
+const DRAG_BEGIN = ['item-drag-begin', 'window-drag-begin'];
+const DRAG_END = ['item-drag-end', 'item-drag-cancelled', 'window-drag-end', 'window-drag-cancelled'];
 
 const flakePx = size => Math.max(2, Math.round(size));
 
@@ -23,6 +27,13 @@ export class Overlay {
         this._ptr = null;
         this._errors = 0;
         this._behindNow = null;
+        this._frameDriven = false;
+        this._poked = false;
+        this._dragging = false;
+        this._tracked = [];
+        this._surfAt = 0;
+        this._surfDt = 0;
+        this._surfList = null;
         this._flakeActors = [];
         this._flakeVis = new Uint8Array(1400);
         this._flakeGen = -1;
@@ -48,9 +59,12 @@ export class Overlay {
 
         this._sigs.push([this._settings, this._settings.connect('changed', (_s, key) => this._onSetting(key))]);
         this._sigs.push([Main.layoutManager, Main.layoutManager.connect('monitors-changed', () => this._resize())]);
-        // Mutter may reorder window_group children as windows are restacked.
-        // Keep the overlay above the background and below the first window actor.
         this._sigs.push([global.display, global.display.connect('restacked', () => this._keepBehindWindows())]);
+        this._sigs.push([global.stage, global.stage.connect('before-update', () => this._onBeforeUpdate())]);
+        for (const name of DRAG_BEGIN)
+            this._sigs.push([Main.overview, Main.overview.connect(name, () => this._setDragging(true))]);
+        for (const name of DRAG_END)
+            this._sigs.push([Main.overview, Main.overview.connect(name, () => this._setDragging(false))]);
 
         if (this._cfg.enabled && this._cfg.intensity !== 'off') this._sim.prefill();
         this._wake();
@@ -72,6 +86,17 @@ export class Overlay {
         this._partActors = [];
         this._pileAreas.clear();
         this._dockMem.clear();
+        this._tracked = [];
+        this._surfList = null;
+        this._frameDriven = false;
+        this._poked = false;
+    }
+
+    _setDragging(on) {
+        this._dragging = on;
+        if (!this._root) return;
+        if (on) this._root.hide();
+        else this._wake();
     }
 
     clear() {
@@ -127,20 +152,25 @@ export class Overlay {
     }
 
     _attach() {
+        const wg = global.window_group;
         if (this._cfg.behind) {
-            const wg = global.window_group;
             wg.add_child(this._root);
             this._keepBehindWindows();
         } else {
-            Main.layoutManager.uiGroup.add_child(this._root);
+            const parent = wg.get_parent();
+            if (parent) {
+                parent.add_child(this._root);
+                parent.set_child_above_sibling(this._root, wg);
+            } else {
+                Main.layoutManager.uiGroup.add_child(this._root);
+            }
         }
         this._behindNow = this._cfg.behind;
     }
 
     _detach() {
         if (this._behindNow === null) return;
-        if (this._behindNow) global.window_group.remove_child(this._root);
-        else Main.layoutManager.uiGroup.remove_child(this._root);
+        this._root.get_parent()?.remove_child(this._root);
         this._behindNow = null;
     }
 
@@ -163,18 +193,14 @@ export class Overlay {
             });
 
             if (firstWindow) {
-                // Place snow immediately below the lowest window actor, not below
-                // the window group's background actor.
                 wg.set_child_below_sibling(root, firstWindow);
                 return;
             }
 
-            // With no window actors, stay above the bottom/background sibling.
             const background = children.find(child => child !== root);
             if (background) wg.set_child_above_sibling(root, background);
         } catch (_e) {
-            // Restacking can race actor destruction or reparenting; never let a
-            // stale actor/signal exception disable the animation loop.
+            return;
         }
     }
 
@@ -197,25 +223,77 @@ export class Overlay {
         this._arm(16);
     }
 
+    _poke() {
+        if (this._frameDriven || this._poked || !this._root) return;
+        this._poked = true;
+        this._arm(16);
+    }
+
     _arm(ms) {
         if (this._tid) GLib.source_remove(this._tid);
         this._tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.max(8, Math.round(ms)), () => {
             this._tid = 0;
-            this._tick();
+            this._onTimer();
             return GLib.SOURCE_REMOVE;
         });
         GLib.Source.set_name_by_id(this._tid, '[snowfall] tick');
     }
 
-    _tick() {
+    _ensureTimer(ms) {
+        if (!this._tid) this._arm(ms);
+    }
+
+    _onTimer() {
         if (!this._root) return;
+        const now = GLib.get_monotonic_time() / 1e6;
+        if (this._frameDriven && this._last && now - this._last < 0.06) {
+            this._arm(FALLBACK_MS);
+            return;
+        }
+        this._run();
+    }
+
+    _run() {
+        if (!this._root) return;
+        this._poked = false;
         try {
             this._tickInner();
             this._errors = 0;
         } catch (e) {
             console.error(`Snowfall: error in tick loop: ${e}\n${e.stack ?? ''}`);
+            this._frameDriven = false;
             if (++this._errors < 5) this._arm(1000);
         }
+    }
+
+    _onBeforeUpdate() {
+        if (!this._root) return;
+        try {
+            if (this._frameDriven) {
+                const now = GLib.get_monotonic_time() / 1e6;
+                if (!this._last || now - this._last >= 0.8 / Math.max(1, this._cfg.fps)) this._run();
+            }
+            if (this._root && this._root.visible && this._tracked.length) this._nudgeWindowPiles();
+        } catch (e) {
+            console.error(`Snowfall: error in frame hook: ${e}`);
+        }
+    }
+
+    _nudgeWindowPiles() {
+        let moved = false;
+        for (const t of this._tracked) {
+            const e = this._pileAreas.get(t.key);
+            if (!e || !e.vis) continue;
+            const r = t.win.get_frame_rect();
+            const px = r.x + 10 - PAD, py = r.y - e.capI - PAD;
+            if (px !== e.px || py !== e.py) {
+                e.area.set_position(px, py);
+                e.px = px;
+                e.py = py;
+                moved = true;
+            }
+        }
+        if (moved) this._poke();
     }
 
     _tickInner() {
@@ -225,26 +303,39 @@ export class Overlay {
         if (dt > 0.25) dt = 1 / 30;
         this._last = now;
 
-        if (!c.enabled) {
+        if (!c.enabled || this._dragging) {
             this._root.hide();
             this._last = 0;
+            this._frameDriven = false;
             return;
         }
         if (c.hideFs && this._anyFullscreen()) {
             this._root.hide();
             this._last = 0;
+            this._frameDriven = false;
             this._arm(500);
             return;
         }
         this._root.show();
 
         const ptr = this._pointer(dt);
-        this._sim.syncSurfaces(this._collectSurfaces(now), dt);
+        this._surfDt += dt;
+        if (!this._surfList || now - this._surfAt >= SURFACE_S) {
+            this._surfList = this._collectSurfaces(now);
+            this._surfAt = now;
+            this._sim.syncSurfaces(this._surfList, this._surfDt);
+            this._surfDt = 0;
+        }
         this._sim.step(dt, ptr);
         this._render(now);
 
-        if (this._sim.busy || this._sim.pointerNear(ptr)) this._arm(1000 / c.fps);
-        else if (this._sim.piles.size > 0) this._arm(250);
+        if (this._sim.busy || this._sim.pointerNear(ptr)) {
+            this._frameDriven = true;
+            this._ensureTimer(FALLBACK_MS);
+        } else {
+            this._frameDriven = false;
+            if (this._sim.piles.size > 0) this._arm(250);
+        }
     }
 
     _anyFullscreen() {
@@ -275,7 +366,9 @@ export class Overlay {
         const overview = Main.overview.visible;
         const ws = global.workspace_manager.get_active_workspace();
 
+        const switching = this._workspaceSwitching();
         const wins = [];
+        const tracked = [];
         for (const a of global.get_window_actors()) {
             const w = a.meta_window;
             if (!w) continue;
@@ -286,8 +379,9 @@ export class Overlay {
             const r = w.get_frame_rect();
             const fs = w.is_fullscreen();
             wins.push({
-                key: `w${w.get_stable_sequence()}`, x: r.x, y: r.y, w: r.width, h: r.height,
-                fs, mon: w.get_monitor(), shown: a.visible && w.located_on_workspace(ws) && !fs,
+                key: `w${w.get_stable_sequence()}`, x: r.x, y: r.y, w: r.width, h: r.height, win: w,
+                fs, mon: w.get_monitor(),
+                shown: a.visible && w.located_on_workspace(ws) && !fs && !switching && !this._displaced(a, w),
             });
         }
 
@@ -307,12 +401,15 @@ export class Overlay {
                     if (!Q.shown) continue;
                     if (Q.y < W.y && Q.y + Q.h > W.y - cap && Q.x < W.x + W.w && Q.x + Q.w > W.x) occl.push([Q.x, Q.x + Q.w]);
                 }
+                if (W.shown) tracked.push({key: W.key, win: W.win});
                 out.push({
                     key: W.key, kind: 'window', x0: W.x + 10, x1: W.x + W.w - 10, y: W.y, cap,
                     occl, hidden: overview || !W.shown,
                 });
             }
         }
+
+        this._tracked = tracked;
 
         for (const d of docks) out.push(d.surface);
 
@@ -338,6 +435,24 @@ export class Overlay {
             }
         }
         return out;
+    }
+
+    _workspaceSwitching() {
+        try {
+            return !!Main.wm._workspaceAnimation?._switchData;
+        } catch (_e) {
+            return false;
+        }
+    }
+
+    _displaced(actor, win) {
+        try {
+            const [ax, ay] = actor.get_transformed_position();
+            const b = win.get_buffer_rect();
+            return Math.abs(ax - b.x) > 300 || Math.abs(ay - b.y) > 300;
+        } catch (_e) {
+            return false;
+        }
     }
 
     _findDocks(mons, now) {
@@ -472,12 +587,13 @@ export class Overlay {
                 const area = new St.DrawingArea({reactive: false});
                 area.connect('repaint', a => this._paintPile(a, key));
                 this._pileLayer.add_child(area);
-                e = {area, vis: true, w: 0, h: 0, px: NaN, py: NaN, t: 0, stale: true};
+                e = {area, vis: true, w: 0, h: 0, px: NaN, py: NaN, t: 0, stale: true, capI: 0};
                 this._pileAreas.set(key, e);
             }
             const capI = Math.ceil(p.cap);
             const w = Math.ceil(p.x1 - p.x0) + 2 * PAD, h = capI + PAD + SINK + 2;
             const px = Math.round(p.x0) - PAD, py = Math.round(p.y) - capI - PAD;
+            e.capI = capI;
             if (e.w !== w || e.h !== h) { e.area.set_size(w, h); e.w = w; e.h = h; e.stale = true; }
             if (e.px !== px || e.py !== py) { e.area.set_position(px, py); e.px = px; e.py = py; }
             if (!e.vis) { e.area.show(); e.vis = true; e.stale = true; }
