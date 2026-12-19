@@ -99,7 +99,6 @@ The idea comes from Snowhush, a snow app for macOS and Windows. Seasons is an in
 
 Seasons used to be called Seasons and started as a snow-only extension. A few things keep the old name on purpose, so updates, settings and links keep working:
 
-- the GitHub repository (`Mavox-ID/Seasons`) and the folder you get after `git clone`
 - the extension ID `snowfall@mavox-id.github.io`, which is also its folder name in `~/.local/share/gnome-shell/extensions/` and its address on Gnome Extensions
 - the settings schema `org.gnome.shell.extensions.snowfall`, so the settings of existing users carry over
 - the setting keys `ground-snow`, `window-snow` and `dock-snow`, which now cover leaves too
