@@ -7,17 +7,36 @@ const SHED_SPEED = 700;
 const AREA_1080P = 1920 * 1080;
 const LEVEL_BASE = { off: 0, light: 90, steady: 230, heavy: 520, variable: 230 };
 
+export const SEASONS = ['winter', 'autumn', 'spring', 'summer'];
+export const K_SNOW = 0, K_LEAF = 1, K_DROP = 2, K_PETAL = 3, K_MOTE = 4;
+
+const PROFILES = {
+    winter: { count: 1, piles: true, ledges: true, capK: 1, repose: REPOSE, windK: 1, gust: 0, dry: null, spill: true },
+    autumn: { count: 0.34, piles: true, ledges: true, capK: 1, repose: 1.1, windK: 2.2, gust: 26, dry: null, spill: true },
+    spring: { count: 1.5, piles: true, ledges: false, capK: 0.17, repose: 0.12, windK: 0.5, gust: 0, dry: [0.035, 0.01], spill: false },
+    summer: { count: 0.3, piles: false, ledges: false, capK: 1, repose: REPOSE, windK: 0.4, gust: 0, dry: null, spill: false },
+};
+
+export function seasonOf(date = new Date()) {
+    const m = date.getMonth();
+    if (m === 11 || m < 2) return 'winter';
+    if (m < 5) return 'spring';
+    if (m < 8) return 'summer';
+    return 'autumn';
+}
+
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
-export class SnowSim {
+export class SeasonSim {
     constructor(opts = {}) {
         this.rand = opts.rand ?? Math.random;
         this.W = 1920;
         this.H = 1080;
         this.cfg = {
             intensity: 'steady', density: 1, wind: 1, accumulate: true, melt: false,
-            cursor: true, flakeScale: 1, depositRate: 1,
+            cursor: true, flakeScale: 1, depositRate: 1, season: 'winter',
         };
+        this.prof = PROFILES.winter;
         this.time = 0;
         this.strength = 1;
         this.strengthTarget = 1;
@@ -31,6 +50,9 @@ export class SnowSim {
         this.fphase = new Float32Array(F); this.fsway = new Float32Array(F);
         this.fswayAmt = new Float32Array(F);
         this.fpx = new Float32Array(F); this.fpy = new Float32Array(F);
+        this.fkind = new Uint8Array(F); this.fcol = new Uint8Array(F);
+        this.fspin = new Float32Array(F); this.fang = new Float32Array(F);
+        this.fage = new Float32Array(F); this.fvis = new Float32Array(F).fill(1);
         this.fAlive = new Uint8Array(F);
         this.aliveFlakes = 0;
         this.flakeHigh = 0;
@@ -58,9 +80,12 @@ export class SnowSim {
 
     configure(cfg) {
         const scaleChanged = cfg.flakeScale !== undefined && cfg.flakeScale !== this.cfg.flakeScale;
+        const seasonChanged = cfg.season !== undefined && cfg.season !== this.cfg.season;
         const wasVariable = this.cfg.intensity === 'variable';
         Object.assign(this.cfg, cfg);
-        if (scaleChanged) this._assignSlots();
+        this.prof = PROFILES[this.cfg.season] ?? PROFILES.winter;
+        if (seasonChanged) this.reset();
+        if (scaleChanged || seasonChanged) this._assignSlots();
         if (this.cfg.intensity === 'variable' && !wasVariable) this.nextShift = this.time;
         if (this.cfg.intensity !== 'variable') { this.strength = 1; this.strengthTarget = 1; }
     }
@@ -70,23 +95,75 @@ export class SnowSim {
         this.H = Math.max(64, H);
     }
 
+    reset() {
+        this.fAlive.fill(0);
+        this.aliveFlakes = 0;
+        this.pAlive.fill(0);
+        this.alivePart = 0;
+        this._reviveBudget = 0;
+        for (const p of this.piles.values()) {
+            p.cols.fill(0);
+            p.maxH = 0; p.dirty = true; p.activeT = 0; p.spillL = 0; p.spillR = 0;
+        }
+    }
+
     _assignSlots() {
-        const r = this.rand, s = this.cfg.flakeScale;
+        const r = this.rand, s = this.cfg.flakeScale, season = this.cfg.season;
         for (let i = 0; i < FLAKE_CAP; i++) {
-            const d = Math.pow(r(), 1.5);
+            let d, kind = K_SNOW;
+            if (season === 'autumn') {
+                d = Math.pow(r(), 1.2);
+                kind = K_LEAF;
+                this.fsz[i] = (7 + d * 8) * s;
+                this.falpha[i] = 0.95;
+                this.fspd[i] = (42 + d * 44) * (0.85 + r() * 0.3);
+                this.fcol[i] = Math.floor(r() * 6);
+                this.fspin[i] = r() * 360;
+            } else if (season === 'spring') {
+                d = Math.pow(r(), 1.3);
+                if (r() < 0.14) {
+                    kind = K_PETAL;
+                    this.fsz[i] = (5 + d * 4) * s;
+                    this.falpha[i] = 0.92;
+                    this.fspd[i] = (26 + d * 30) * (0.85 + r() * 0.3);
+                    this.fcol[i] = Math.floor(r() * 3);
+                    this.fspin[i] = r() * 360;
+                } else {
+                    kind = K_DROP;
+                    this.fsz[i] = (9 + d * 13) * s;
+                    this.falpha[i] = 0.3 + 0.45 * d;
+                    this.fspd[i] = (520 + d * 420) * (0.9 + r() * 0.2);
+                }
+            } else if (season === 'summer') {
+                d = Math.pow(r(), 1.4);
+                kind = K_MOTE;
+                this.fsz[i] = (2 + d * 3.2) * s;
+                this.falpha[i] = 0.45 + 0.5 * d;
+                this.fspd[i] = (r() - 0.6) * 20;
+            } else {
+                d = Math.pow(r(), 1.5);
+                this.fsz[i] = (1.7 + d * 3.4) * s;
+                this.falpha[i] = 0.5 + 0.5 * d;
+                this.fspd[i] = (24 + d * 62) * (0.85 + r() * 0.3);
+            }
             this.fd[i] = d;
-            this.fsz[i] = (1.7 + d * 3.4) * s;
-            this.falpha[i] = 0.5 + 0.5 * d;
-            this.fspd[i] = (24 + d * 62) * (0.85 + r() * 0.3);
+            this.fkind[i] = kind;
         }
         this.flakeGen++;
+    }
+
+    get sunStrength() {
+        const l = this.cfg.intensity;
+        if (l === 'off') return 0;
+        if (l === 'variable') return clamp(this.strength * 0.75, 0.15, 1);
+        return { light: 0.55, steady: 0.8, heavy: 1 }[l] ?? 0.8;
     }
 
     get target() {
         const base = LEVEL_BASE[this.cfg.intensity] ?? 0;
         const area = clamp((this.W * this.H) / AREA_1080P, 0.45, 3);
         const k = this.cfg.intensity === 'variable' ? this.strength : 1;
-        return Math.min(FLAKE_CAP, Math.round(base * this.cfg.density * area * k));
+        return Math.min(FLAKE_CAP, Math.round(base * this.prof.count * this.cfg.density * area * k));
     }
 
     prefill() {
@@ -223,6 +300,10 @@ export class SnowSim {
             this.parea[i] = area; this.pkind[i] = kind; this.page[i] = 0;
             if (kind === 1) {
                 this.psz[i] = 1.4 + r() * 1.2; this.pal[i] = 0.75; this.plife[i] = 0.5 + r() * 0.7;
+            } else if (kind === 3) {
+                this.psz[i] = 3; this.pal[i] = 0.8; this.plife[i] = 0.7 + r() * 0.5;
+            } else if (kind === 4) {
+                this.psz[i] = 1.3 + r() * 1.2; this.pal[i] = 0.85; this.plife[i] = 0.35 + r() * 0.25;
             } else if (kind === 2) {
                 this.psz[i] = clamp(Math.sqrt(area) * 1.1, 3, 7); this.pal[i] = 0.97; this.plife[i] = 0;
             } else {
@@ -258,7 +339,13 @@ export class SnowSim {
 
     _updateWeather(dt) {
         const t = this.time;
-        this.wind = this.cfg.wind * (16 * Math.sin(t * 0.13) + 9 * Math.sin(t * 0.31 + 1.7) + 5 * Math.sin(t * 0.77 + 0.4));
+        const pr = this.prof;
+        let w = this.cfg.wind * pr.windK * (16 * Math.sin(t * 0.13) + 9 * Math.sin(t * 0.31 + 1.7) + 5 * Math.sin(t * 0.77 + 0.4));
+        if (pr.gust) {
+            const env = Math.max(0, Math.sin(t * 0.19)) * Math.max(0, Math.sin(t * 0.047 + 1.3));
+            w += this.cfg.wind * pr.gust * env * (Math.sin(t * 0.031) >= 0 ? 1 : -1);
+        }
+        this.wind = w;
         if (this.cfg.intensity === 'variable') {
             if (t >= this.nextShift) {
                 this.strengthTarget = 0.3 + this.rand() * 1.5;
@@ -276,12 +363,26 @@ export class SnowSim {
         this.fsway[i] = 0.6 + r() * 1.3;
         this.fswayAmt[i] = 6 + r() * 16;
         this.fpx[i] = 0; this.fpy[i] = 0;
+        this.fage[i] = 0;
+        if (this.fkind[i] === K_MOTE) {
+            this.fy[i] = r() * this.H;
+            this.fvis[i] = 0;
+        } else {
+            this.fvis[i] = 1;
+        }
         if (!this.fAlive[i]) { this.fAlive[i] = 1; this.aliveFlakes++; }
         if (i >= this.flakeHigh) this.flakeHigh = i + 1;
     }
 
     _kill(i) {
         if (this.fAlive[i]) { this.fAlive[i] = 0; this.aliveFlakes--; }
+    }
+
+    _flakeArea(i, kind) {
+        const z = this.fsz[i];
+        if (kind === K_LEAF) return z * z * 0.09;
+        if (kind === K_PETAL) return z * z * 0.08;
+        return z * z * 0.8;
     }
 
     _stepFlakes(dt, ptr) {
@@ -300,14 +401,15 @@ export class SnowSim {
         const fx = this.fx, fy = this.fy, A = this.fAlive;
         const wind = this.wind, W = this.W, H = this.H;
         const pd = Math.exp(-2.5 * dt);
-        const land = this.cfg.accumulate && this.pileList.length > 0;
+        const land = this.cfg.accumulate && this.prof.piles && this.pileList.length > 0;
         const sp = ptr ? Math.hypot(ptr.vx, ptr.vy) : 0;
         const R = 38, R2 = R * R;
         for (let i = 0; i < this.flakeHigh; i++) {
             if (!A[i]) continue;
+            const kind = this.fkind[i];
             this.fphase[i] += this.fsway[i] * dt;
             let x = fx[i], y = fy[i];
-            if (ptr && sp > 40) {
+            if (ptr && sp > 40 && kind !== K_DROP) {
                 const dx = x - ptr.x, dy = y - ptr.y, d2 = dx * dx + dy * dy;
                 if (d2 < R2) {
                     const d = Math.sqrt(d2) + 0.001, k = 1 - d / R;
@@ -315,16 +417,44 @@ export class SnowSim {
                     this.fpy[i] += (dy / d) * k * 200 + ptr.vy * 0.06 * k;
                 }
             }
-            const vx = this.fswayAmt[i] * Math.sin(this.fphase[i]) + wind * (0.5 + this.fd[i] * 0.5) + this.fpx[i];
-            const vy = this.fspd[i] + this.fpy[i];
+            const ph = this.fphase[i], fd = this.fd[i];
+            let vx, vy;
+            if (kind === K_DROP) {
+                vx = wind * 2.6 * (0.5 + fd * 0.5);
+                vy = this.fspd[i];
+                this.fang[i] = -Math.atan2(vx, vy) * 57.29578;
+            } else if (kind === K_LEAF) {
+                vx = this.fswayAmt[i] * 1.5 * Math.sin(ph) + wind * (0.6 + fd * 0.8) + this.fpx[i];
+                vy = this.fspd[i] * (0.8 + 0.4 * Math.sin(ph * 1.3 + 1)) + this.fpy[i];
+                this.fang[i] = this.fspin[i] + 55 * Math.sin(ph * 1.3);
+            } else if (kind === K_PETAL) {
+                vx = this.fswayAmt[i] * Math.sin(ph) + wind * (0.7 + 0.3 * fd) + this.fpx[i];
+                vy = this.fspd[i] * (0.85 + 0.3 * Math.sin(ph * 0.9)) + this.fpy[i];
+                this.fang[i] = this.fspin[i] + 40 * Math.sin(ph);
+            } else if (kind === K_MOTE) {
+                vx = this.fswayAmt[i] * 0.6 * Math.sin(ph) + wind * 0.15 + this.fpx[i];
+                vy = this.fspd[i] + 7 * Math.cos(ph * 0.8) + this.fpy[i];
+                this.fage[i] += dt;
+                this.fvis[i] = Math.min(1, this.fage[i] / 1.5) * (0.55 + 0.45 * Math.sin(ph * 2.3));
+            } else {
+                vx = this.fswayAmt[i] * Math.sin(ph) + wind * (0.5 + fd * 0.5) + this.fpx[i];
+                vy = this.fspd[i] + this.fpy[i];
+            }
             this.fpx[i] *= pd; this.fpy[i] *= pd;
             const ny = y + vy * dt;
             x += vx * dt;
             if (x < -90) x += W + 180; else if (x > W + 90) x -= W + 180;
+            if (kind === K_MOTE) {
+                fx[i] = x;
+                fy[i] = ny < -12 ? H + 12 : ny > H + 12 ? -12 : ny;
+                if (this.aliveFlakes > target && this.rand() < dt * 0.9) this._kill(i);
+                continue;
+            }
             if (land) {
                 const hit = this._land(x, y, ny);
                 if (hit) {
-                    this._deposit(hit, x, this.fsz[i] * this.fsz[i] * 0.8);
+                    if (kind === K_DROP) this._rainHit(hit, x);
+                    else this._deposit(hit, x, this._flakeArea(i, kind));
                     fx[i] = x; fy[i] = ny;
                     this._kill(i);
                     continue;
@@ -335,6 +465,19 @@ export class SnowSim {
         }
     }
 
+    _rainHit(p, x) {
+        const c = clamp(((x - p.x0) / COL_W) | 0, 0, p.n - 1);
+        const top = p.y - p.cols[c];
+        this._deposit(p, x, 2);
+        const r = this.rand;
+        if (r() < 0.5) {
+            const n = 1 + (r() < 0.5 ? 1 : 0);
+            for (let k = 0; k < n; k++)
+                this._spawnPart(x, top - 1, (r() - 0.5) * 80, -(60 + r() * 90), 0, 4);
+        }
+        if (r() < 0.25) this._spawnPart(x, top, 0, 0, 0, 3);
+    }
+
     _stepParticles(dt) {
         const G = GRAVITY, W = this.W, H = this.H;
         const land = this.pileList.length > 0;
@@ -342,6 +485,18 @@ export class SnowSim {
         const moteDrag = Math.exp(-4.2 * dt);
         for (let i = 0; i < this.partHigh; i++) {
             if (!this.pAlive[i]) continue;
+            if (this.pkind[i] === 3) {
+                this.page[i] += dt;
+                if (this.page[i] >= this.plife[i]) this._killPart(i);
+                continue;
+            }
+            if (this.pkind[i] === 4) {
+                this.pvy[i] += 900 * dt;
+                this.px[i] += this.pvx[i] * dt; this.py[i] += this.pvy[i] * dt;
+                this.page[i] += dt;
+                if (this.page[i] >= this.plife[i]) this._killPart(i);
+                continue;
+            }
             if (this.pkind[i] === 1) {
                 this.pvx[i] *= moteDrag; this.pvy[i] = this.pvy[i] * moteDrag - 14 * dt;
                 this.px[i] += this.pvx[i] * dt; this.py[i] += this.pvy[i] * dt;
@@ -391,13 +546,14 @@ export class SnowSim {
         let c = Math.floor((x - p.x0) / COL_W);
         c = clamp(c, 0, p.n - 1);
         const cols = p.cols;
-        const f = Math.max(0, 1 - cols[c] / p.cap);
+        const capE = p.cap * this.prof.capK;
+        const f = Math.max(0, 1 - cols[c] / capE);
         const amount = (area / COL_W) * 0.7 * this.cfg.depositRate * f * f;
         cols[c] += amount * 0.5;
         if (c > 0) cols[c - 1] += amount * 0.25;
         if (c < p.n - 1) cols[c + 1] += amount * 0.25;
         for (let i = Math.max(0, c - 1), e = Math.min(p.n - 1, c + 1); i <= e; i++) {
-            if (cols[i] > p.cap) cols[i] = p.cap;
+            if (cols[i] > capE) cols[i] = capE;
             if (cols[i] > p.maxH) p.maxH = cols[i];
         }
         p.dirty = true;
@@ -412,7 +568,8 @@ export class SnowSim {
                 p.activeT -= dt;
                 this._relax(p);
             }
-            if (this.cfg.melt && p.maxH > 0.05) {
+            const dry = this.prof.dry ?? (this.cfg.melt ? [0.01, 0.0025] : null);
+            if (dry && p.maxH > 0.05) {
                 p.meltT += dt;
                 if (p.meltT >= 0.25) {
                     const m = p.meltT; p.meltT = 0;
@@ -420,7 +577,7 @@ export class SnowSim {
                     for (let i = 0; i < p.n; i++) {
                         let h = p.cols[i];
                         if (h <= 0) continue;
-                        h -= m * (0.01 + 0.0025 * h);
+                        h -= m * (dry[0] + dry[1] * h);
                         if (h < 0.05) h = 0;
                         p.cols[i] = h;
                         if (h > mx) mx = h;
@@ -432,7 +589,7 @@ export class SnowSim {
     }
 
     _relax(p) {
-        const c = p.cols, n = p.n, lim = REPOSE * COL_W;
+        const c = p.cols, n = p.n, lim = this.prof.repose * COL_W;
         for (let pass = 0; pass < 2; pass++) {
             for (let i = 0; i < n - 1; i++) {
                 const d = c[i] - c[i + 1];
@@ -445,8 +602,9 @@ export class SnowSim {
                 else if (d < -lim) { const t = (-d - lim) * 0.5; c[i] += t; c[i + 1] -= t; }
             }
         }
-        if (!p.wallL && c[0] > lim) { p.spillL += (c[0] - lim) * COL_W; c[0] = lim; }
-        if (!p.wallR && c[n - 1] > lim) { p.spillR += (c[n - 1] - lim) * COL_W; c[n - 1] = lim; }
+        const spill = this.prof.spill;
+        if (!p.wallL && c[0] > lim) { if (spill) p.spillL += (c[0] - lim) * COL_W; c[0] = lim; }
+        if (!p.wallR && c[n - 1] > lim) { if (spill) p.spillR += (c[n - 1] - lim) * COL_W; c[n - 1] = lim; }
         const r = this.rand;
         if (p.spillL > 5) { this._spawnPart(p.x0 + 1, p.y - lim, -20 - r() * 50, -r() * 20, p.spillL, 0); p.spillL = 0; }
         if (p.spillR > 5) { this._spawnPart(p.x1 - 1, p.y - lim, 20 + r() * 50, -r() * 20, p.spillR, 0); p.spillR = 0; }

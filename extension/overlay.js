@@ -4,7 +4,7 @@ import St from 'gi://St';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import {SnowSim, COL_W, occludedAt} from './sim.js';
+import {SeasonSim, COL_W, occludedAt, seasonOf, K_LEAF, K_DROP, K_PETAL, K_MOTE} from './sim.js';
 
 const PAD = 4;
 const SINK = 3;
@@ -12,6 +12,15 @@ const PAINT_S = 0.09;
 const DOCK_MEMORY_S = 90;
 const FALLBACK_MS = 120;
 const SURFACE_S = 0.03;
+const RAY_Q = 4;
+const RAY_SLICES = 10;
+const LEAF_COLORS = [[201, 64, 27], [232, 122, 28], [240, 184, 40], [150, 82, 28], [176, 52, 38], [214, 150, 40]];
+const PETAL_COLORS = [[255, 196, 210], [255, 220, 228], [250, 170, 195]];
+const PILE_COLORS = {
+    winter: {fill: [0.97, 0.985, 1.0, 0.97], shade: [0.66, 0.76, 0.9, 0.28], line: [0.5, 0.62, 0.8, 0.5]},
+    autumn: {fill: [0.5, 0.28, 0.1, 0.97], shade: [0.78, 0.42, 0.12, 0.45], line: [0.35, 0.18, 0.06, 0.6]},
+    spring: {fill: [0.42, 0.62, 0.88, 0.5], shade: [0.2, 0.4, 0.72, 0.3], line: [0.88, 0.95, 1.0, 0.8]},
+};
 const DRAG_BEGIN = ['item-drag-begin', 'window-drag-begin'];
 const DRAG_END = ['item-drag-end', 'item-drag-cancelled', 'window-drag-end', 'window-drag-cancelled'];
 
@@ -20,7 +29,7 @@ const flakePx = size => Math.max(2, Math.round(size));
 export class Overlay {
     constructor(settings) {
         this._settings = settings;
-        this._sim = new SnowSim();
+        this._sim = new SeasonSim();
         this._cfg = {};
         this._tid = 0;
         this._last = 0;
@@ -36,6 +45,15 @@ export class Overlay {
         this._surfList = null;
         this._flakeActors = [];
         this._flakeVis = new Uint8Array(1400);
+        this._fw = new Float32Array(1400);
+        this._fh = new Float32Array(1400);
+        this._fangPrev = new Float32Array(1400);
+        this._rays = null;
+        this._rayDirty = true;
+        this._seasonAt = 0;
+        this._W = 0;
+        this._H = 0;
+        this.onSeasonChange = null;
         this._flakeGen = -1;
         this._partActors = [];
         this._partVis = new Uint8Array(900);
@@ -47,9 +65,11 @@ export class Overlay {
     }
 
     enable() {
-        this._root = new Clutter.Actor({name: 'snowfall-overlay', reactive: false});
+        this._root = new Clutter.Actor({name: 'seasons-overlay', reactive: false});
         this._pileLayer = new Clutter.Actor({reactive: false});
         this._flakeLayer = new Clutter.Actor({reactive: false});
+        this._rayLayer = new Clutter.Actor({reactive: false});
+        this._root.add_child(this._rayLayer);
         this._root.add_child(this._pileLayer);
         this._root.add_child(this._flakeLayer);
 
@@ -88,8 +108,17 @@ export class Overlay {
         this._dockMem.clear();
         this._tracked = [];
         this._surfList = null;
+        this._rays = null;
         this._frameDriven = false;
         this._poked = false;
+    }
+
+    get season() {
+        return this._cfg.season ?? 'winter';
+    }
+
+    _resolveSeason(value) {
+        return value === 'auto' || !value ? seasonOf() : value;
     }
 
     _setDragging(on) {
@@ -106,7 +135,10 @@ export class Overlay {
 
     _readSettings() {
         const s = this._settings;
+        const prevSeason = this._cfg.season;
         this._cfg = {
+            seasonSetting: s.get_string('season'),
+            season: this._resolveSeason(s.get_string('season')),
             enabled: s.get_boolean('enabled'),
             intensity: s.get_string('intensity'),
             density: s.get_double('density'),
@@ -128,8 +160,13 @@ export class Overlay {
         const c = this._cfg;
         this._sim.configure({
             intensity: c.intensity, density: c.density, wind: c.wind, accumulate: c.accumulate,
-            melt: c.melt, cursor: c.cursor, flakeScale: c.flakeSize, depositRate: c.accSpeed,
+            melt: c.melt, cursor: c.cursor, flakeScale: c.flakeSize, depositRate: c.accSpeed, season: c.season,
         });
+        if (prevSeason !== undefined && prevSeason !== c.season) {
+            this._rayDirty = true;
+            if (c.enabled && c.intensity !== 'off') this._sim.prefill();
+            this.onSeasonChange?.();
+        }
     }
 
     _onSetting(key) {
@@ -211,6 +248,9 @@ export class Overlay {
             W = Math.max(W, m.x + m.width);
             H = Math.max(H, m.y + m.height);
         }
+        this._W = W;
+        this._H = H;
+        this._rayDirty = true;
         this._root.set_position(0, 0);
         this._root.set_size(W, H);
         this._sim.resize(W, H);
@@ -236,7 +276,7 @@ export class Overlay {
             this._onTimer();
             return GLib.SOURCE_REMOVE;
         });
-        GLib.Source.set_name_by_id(this._tid, '[snowfall] tick');
+        GLib.Source.set_name_by_id(this._tid, '[seasons] tick');
     }
 
     _ensureTimer(ms) {
@@ -260,7 +300,7 @@ export class Overlay {
             this._tickInner();
             this._errors = 0;
         } catch (e) {
-            console.error(`Snowfall: error in tick loop: ${e}\n${e.stack ?? ''}`);
+            console.error(`Seasons: error in tick loop: ${e}\n${e.stack ?? ''}`);
             this._frameDriven = false;
             if (++this._errors < 5) this._arm(1000);
         }
@@ -275,7 +315,7 @@ export class Overlay {
             }
             if (this._root && this._root.visible && this._tracked.length) this._nudgeWindowPiles();
         } catch (e) {
-            console.error(`Snowfall: error in frame hook: ${e}`);
+            console.error(`Seasons: error in frame hook: ${e}`);
         }
     }
 
@@ -297,8 +337,8 @@ export class Overlay {
     }
 
     _tickInner() {
-        const c = this._cfg;
         const now = GLib.get_monotonic_time() / 1e6;
+        let c = this._cfg;
         let dt = this._last ? now - this._last : 1 / 30;
         if (dt > 0.25) dt = 1 / 30;
         this._last = now;
@@ -317,6 +357,14 @@ export class Overlay {
             return;
         }
         this._root.show();
+
+        if (now - this._seasonAt > 60) {
+            this._seasonAt = now;
+            if (c.seasonSetting === 'auto' && seasonOf() !== c.season) {
+                this._readSettings();
+                c = this._cfg;
+            }
+        }
 
         const ptr = this._pointer(dt);
         this._surfDt += dt;
@@ -366,6 +414,11 @@ export class Overlay {
         const overview = Main.overview.visible;
         const ws = global.workspace_manager.get_active_workspace();
 
+        const prof = this._sim.prof;
+        if (!prof.piles) {
+            this._tracked = [];
+            return [];
+        }
         const switching = this._workspaceSwitching();
         const wins = [];
         const tracked = [];
@@ -387,7 +440,7 @@ export class Overlay {
 
         const docks = c.dockSnow ? this._findDocks(mons, now) : [];
 
-        if (c.windowSnow) {
+        if (c.windowSnow && prof.ledges) {
             for (let i = 0; i < wins.length; i++) {
                 const W = wins[i];
                 if (W.fs || W.w < 90 || W.mon < 0 || W.mon >= mons.length) continue;
@@ -411,7 +464,7 @@ export class Overlay {
 
         this._tracked = tracked;
 
-        for (const d of docks) out.push(d.surface);
+        if (prof.ledges) for (const d of docks) out.push(d.surface);
 
         if (c.groundSnow) {
             const disp = global.display;
@@ -505,24 +558,48 @@ export class Overlay {
         this._renderPiles(now);
         this._renderFlakes(sim);
         this._renderParticles(sim);
+        this._updateRays(now);
     }
 
     _rebuildFlakes() {
         for (const a of this._flakeActors) a?.destroy();
         this._flakeActors = [];
         this._flakeVis.fill(0);
+        this._fangPrev.fill(0);
         this._flakeGen = this._sim.flakeGen;
     }
 
     _makeFlake(i) {
         const sim = this._sim;
-        const s = flakePx(sim.fsz[i]);
+        const kind = sim.fkind[i];
         const alpha = sim.falpha[i].toFixed(2);
-        const outline = s >= 4 ? 'border: 1px solid rgba(105,135,180,0.32);' : '';
-        const a = new St.Widget({
-            reactive: false, width: s, height: s,
-            style: `background-color: rgba(255,255,255,${alpha}); border-radius: ${s}px; ${outline}`,
-        });
+        let w, h, style;
+        if (kind === K_LEAF) {
+            w = Math.max(4, Math.round(sim.fsz[i]));
+            h = Math.max(3, Math.round(w * 0.72));
+            const [r, g, b] = LEAF_COLORS[sim.fcol[i] % LEAF_COLORS.length];
+            style = `background-color: rgba(${r},${g},${b},${alpha}); border-radius: ${w}px 0 ${w}px 0;`;
+        } else if (kind === K_DROP) {
+            w = Math.max(1, Math.round(sim.cfg.flakeScale));
+            h = Math.max(4, Math.round(sim.fsz[i]));
+            style = `background-color: rgba(185,212,255,${alpha}); border-radius: 1px;`;
+        } else if (kind === K_PETAL) {
+            w = Math.max(3, Math.round(sim.fsz[i]));
+            h = Math.max(2, Math.round(w * 0.6));
+            const [r, g, b] = PETAL_COLORS[sim.fcol[i] % PETAL_COLORS.length];
+            style = `background-color: rgba(${r},${g},${b},${alpha}); border-radius: ${w}px ${Math.round(w * 0.3)}px;`;
+        } else if (kind === K_MOTE) {
+            w = h = Math.max(2, Math.round(sim.fsz[i]));
+            style = `background-color: rgba(255,244,190,${alpha}); border-radius: ${w}px; box-shadow: 0 0 ${w * 2 + 2}px rgba(255,232,140,0.85);`;
+        } else {
+            w = h = flakePx(sim.fsz[i]);
+            const outline = w >= 4 ? 'border: 1px solid rgba(105,135,180,0.32);' : '';
+            style = `background-color: rgba(255,255,255,${alpha}); border-radius: ${w}px; ${outline}`;
+        }
+        const a = new St.Widget({reactive: false, width: w, height: h, style});
+        if (kind === K_LEAF || kind === K_DROP || kind === K_PETAL) a.set_pivot_point(0.5, 0.5);
+        this._fw[i] = w;
+        this._fh[i] = h;
         a.hide();
         this._flakeLayer.add_child(a);
         return a;
@@ -536,13 +613,38 @@ export class Overlay {
             if (sim.fAlive[i]) {
                 if (!a) a = this._flakeActors[i] = this._makeFlake(i);
                 if (!vis[i]) { a.show(); vis[i] = 1; }
-                const h = flakePx(sim.fsz[i]) / 2;
-                a.set_translation(sim.fx[i] - h, sim.fy[i] - h, 0);
+                a.set_translation(sim.fx[i] - this._fw[i] / 2, sim.fy[i] - this._fh[i] / 2, 0);
+                const kind = sim.fkind[i];
+                if (kind === K_LEAF || kind === K_DROP || kind === K_PETAL) {
+                    const ang = sim.fang[i];
+                    if (Math.abs(ang - this._fangPrev[i]) > 0.4) {
+                        a.rotation_angle_z = ang;
+                        this._fangPrev[i] = ang;
+                    }
+                } else if (kind === K_MOTE) {
+                    a.opacity = Math.round(255 * Math.max(0, Math.min(1, sim.fvis[i])));
+                }
             } else if (vis[i]) {
                 a.hide();
                 vis[i] = 0;
             }
         }
+    }
+
+    _partStyle(kind, s, gen) {
+        const season = this._cfg.season;
+        if (season === 'autumn') {
+            const [r, g, b] = LEAF_COLORS[gen % LEAF_COLORS.length];
+            const rad = kind === 1 ? `${s}px` : `${s}px 0 ${s}px 0`;
+            return `background-color: rgb(${r},${g},${b}); border-radius: ${rad};`;
+        }
+        if (season === 'spring') {
+            if (kind === 3) return 'border: 1px solid rgba(225,240,255,0.85); border-radius: 8px;';
+            const c = kind === 1 ? '225,238,255' : '165,200,240';
+            return `background-color: rgb(${c}); border-radius: ${s}px;`;
+        }
+        const outline = (kind !== 1 && s >= 3) ? 'border: 1px solid rgba(105,135,180,0.32);' : '';
+        return `background-color: rgb(255,255,255); border-radius: ${s}px; ${outline}`;
     }
 
     _renderParticles(sim) {
@@ -554,18 +656,31 @@ export class Overlay {
                     a = this._partActors[i] = new St.Widget({reactive: false});
                     this._flakeLayer.add_child(a);
                 }
+                const kind = sim.pkind[i];
+                const s = Math.max(1, Math.round(sim.psz[i]));
                 if (this._partGen[i] !== sim.pgen[i]) {
                     this._partGen[i] = sim.pgen[i];
-                    const s = Math.max(1, Math.round(sim.psz[i]));
-                    const outline = (sim.pkind[i] !== 1 && s >= 3) ? 'border: 1px solid rgba(105,135,180,0.32);' : '';
-                    a.set_size(s, s);
-                    a.set_style(`background-color: rgb(255,255,255); border-radius: ${s}px; ${outline}`);
+                    if (kind === 3) {
+                        a.set_size(16, 6);
+                        a.set_pivot_point(0.5, 0.5);
+                    } else {
+                        a.set_size(s, s);
+                        a.set_scale(1, 1);
+                    }
+                    a.set_style(this._partStyle(kind, s, sim.pgen[i]));
                 }
                 if (!vis[i]) { a.show(); vis[i] = 1; }
-                const fade = sim.pkind[i] === 1 ? sim.pal[i] * Math.max(0, 1 - sim.page[i] / sim.plife[i]) : sim.pal[i];
+                const life = sim.page[i] / Math.max(0.001, sim.plife[i]);
+                let fade = sim.pal[i];
+                if (kind === 1 || kind === 4) fade *= Math.max(0, 1 - life);
+                else if (kind === 3) {
+                    fade *= Math.max(0, 1 - life);
+                    const k = 0.3 + 1.3 * Math.min(1, life);
+                    a.set_scale(k, k);
+                }
                 a.opacity = Math.round(fade * 255);
-                const h = Math.max(1, Math.round(sim.psz[i])) / 2;
-                a.set_translation(sim.px[i] - h, sim.py[i] - h, 0);
+                const hw = kind === 3 ? 8 : s / 2, hh = kind === 3 ? 3 : s / 2;
+                a.set_translation(sim.px[i] - hw, sim.py[i] - hh, 0);
             } else if (vis[i]) {
                 a.hide();
                 vis[i] = 0;
@@ -626,12 +741,15 @@ export class Overlay {
                 const a = i > 0 ? c[i - 1] : c[i], b = i < n - 1 ? c[i + 1] : c[i];
                 hv[i] = a * 0.25 + c[i] * 0.5 + b * 0.25;
             }
+            const season = this._cfg.season;
+            const pal = PILE_COLORS[season] ?? PILE_COLORS.winter;
             let i = 0;
             while (i < n) {
                 if (hv[i] < 0.12) { i++; continue; }
                 let j = i;
                 while (j < n && hv[j] >= 0.12) j++;
-                this._drawRun(cr, hv, i, j, base);
+                this._drawRun(cr, hv, i, j, base, pal);
+                if (season === 'autumn') this._drawLeafDots(cr, hv, i, j, base);
                 i = j;
             }
         } finally {
@@ -639,7 +757,28 @@ export class Overlay {
         }
     }
 
-    _drawRun(cr, hv, i0, j0, base) {
+    _drawLeafDots(cr, hv, i0, j0, base) {
+        for (let ci = 0; ci < 4; ci++) {
+            const [r, g, b] = LEAF_COLORS[ci];
+            let any = false;
+            cr.newPath();
+            for (let k = i0; k < j0; k += 2) {
+                if (hv[k] < 1.2 || (Math.imul(k, 2654435761) >>> 0) % 4 !== ci) continue;
+                const x = PAD + (k + 0.5) * COL_W, y = base - hv[k] + 1;
+                cr.moveTo(x - 2.2, y + 1);
+                cr.lineTo(x, y - 1.6);
+                cr.lineTo(x + 2.2, y + 1);
+                cr.lineTo(x, y + 2.6);
+                cr.closePath();
+                any = true;
+            }
+            if (!any) continue;
+            cr.setSourceRGBA(r / 255, g / 255, b / 255, 0.95);
+            cr.fill();
+        }
+    }
+
+    _drawRun(cr, hv, i0, j0, base, pal) {
         const xl = PAD + i0 * COL_W, xr = PAD + j0 * COL_W;
 
         cr.newPath();
@@ -649,7 +788,7 @@ export class Overlay {
         cr.lineTo(xr, base);
         cr.lineTo(xr, base + SINK);
         cr.closePath();
-        cr.setSourceRGBA(0.97, 0.985, 1.0, 0.97);
+        cr.setSourceRGBA(...pal.fill);
         cr.fill();
 
         cr.newPath();
@@ -659,7 +798,7 @@ export class Overlay {
         cr.lineTo(xr, base);
         cr.lineTo(xr, base + SINK);
         cr.closePath();
-        cr.setSourceRGBA(0.66, 0.76, 0.9, 0.28);
+        cr.setSourceRGBA(...pal.shade);
         cr.fill();
 
         cr.newPath();
@@ -667,7 +806,84 @@ export class Overlay {
         for (let k = i0; k < j0; k++) cr.lineTo(PAD + (k + 0.5) * COL_W, base - hv[k]);
         cr.lineTo(xr, base);
         cr.setLineWidth(1);
-        cr.setSourceRGBA(0.5, 0.62, 0.8, 0.5);
+        cr.setSourceRGBA(...pal.line);
         cr.stroke();
+    }
+
+    _updateRays(now) {
+        const c = this._cfg, sim = this._sim;
+        const strength = sim.sunStrength;
+        const on = c.season === 'summer' && c.enabled && strength > 0 && this._W > 0;
+        if (!on) {
+            if (this._rays) this._rayLayer.hide();
+            return;
+        }
+        if (!this._rays) {
+            this._rays = [0, 1].map(idx => {
+                const area = new St.DrawingArea({reactive: false});
+                area.connect('repaint', a => this._paintRays(a, idx));
+                area.set_scale(RAY_Q, RAY_Q);
+                this._rayLayer.add_child(area);
+                return area;
+            });
+            this._rayDirty = true;
+        }
+        if (this._rayDirty) {
+            const qw = Math.ceil(this._W / RAY_Q), qh = Math.ceil(this._H / RAY_Q);
+            for (const area of this._rays) {
+                area.set_size(qw, qh);
+                area.queue_repaint();
+            }
+            this._rayDirty = false;
+        }
+        this._rayLayer.show();
+        this._rays[0].opacity = Math.round(255 * strength * (0.68 + 0.32 * Math.sin(now * 0.35)));
+        this._rays[1].opacity = Math.round(255 * strength * (0.62 + 0.38 * Math.sin(now * 0.23 + 2)));
+    }
+
+    _paintRays(area, idx) {
+        const cr = area.get_context();
+        try {
+            cr.setOperator(0);
+            cr.paint();
+            cr.setOperator(2);
+            const [w, h] = area.get_surface_size();
+            if (!w || !h) return;
+            const sx = w * 0.88, sy = -h * 0.12;
+            const diag = Math.hypot(w, h) * 1.15;
+            if (idx === 0) {
+                for (let j = 0; j < 14; j++) {
+                    cr.newPath();
+                    cr.arc(sx, sy, diag * 0.5 * (1 - j / 14), 0, Math.PI * 2);
+                    cr.setSourceRGBA(1, 0.96, 0.72, 0.03);
+                    cr.fill();
+                }
+            }
+            const N = idx === 0 ? 8 : 13;
+            const base = idx === 0 ? 0.085 : 0.06;
+            for (let k = 0; k < N; k++) {
+                const jit = Math.sin(k * 12.9898 + idx * 4.1) * 0.5 + 0.5;
+                const ang = (100 + 62 * (k + 0.3 + 0.4 * jit) / N) * Math.PI / 180;
+                const spread = (idx === 0 ? 3.4 : 1.7) * (0.6 + 0.8 * jit) * Math.PI / 180;
+                const dx = Math.cos(ang), dy = Math.sin(ang);
+                for (let layer = 0; layer < 3; layer++) {
+                    const wk = 1 - layer * 0.33;
+                    for (let sl = 0; sl < RAY_SLICES; sl++) {
+                        const d0 = diag * sl / RAY_SLICES, d1 = diag * (sl + 1) / RAY_SLICES;
+                        const o0 = Math.tan(spread * wk) * d0, o1 = Math.tan(spread * wk) * d1;
+                        cr.newPath();
+                        cr.moveTo(sx + dx * d0 - dy * o0, sy + dy * d0 + dx * o0);
+                        cr.lineTo(sx + dx * d1 - dy * o1, sy + dy * d1 + dx * o1);
+                        cr.lineTo(sx + dx * d1 + dy * o1, sy + dy * d1 - dx * o1);
+                        cr.lineTo(sx + dx * d0 + dy * o0, sy + dy * d0 - dx * o0);
+                        cr.closePath();
+                        cr.setSourceRGBA(1, 0.95, 0.7, base * 0.4 * Math.pow(1 - sl / RAY_SLICES, 1.4));
+                        cr.fill();
+                    }
+                }
+            }
+        } finally {
+            cr.$dispose();
+        }
     }
 }

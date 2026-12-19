@@ -16,5 +16,5 @@ if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
 fi
 
 command -v dconf >/dev/null && dconf reset -f /org/gnome/shell/extensions/snowfall/ || true
-rm -rf "$DEST" "$HOME/.local/bin/snowfall"
-echo "Snowfall removed. Log out and back in so the shell unloads it from memory"
+rm -rf "$DEST" "$HOME/.local/bin/seasons" "$HOME/.local/bin/snowfall"
+echo "Seasons removed. Log out and back in so the shell unloads it from memory"

@@ -1,4 +1,4 @@
-export const CAIRO_ALLOWED = new Set(['setOperator', 'paint', 'newPath', 'moveTo', 'lineTo', 'closePath', 'setSourceRGBA', 'fill', 'setLineWidth', 'stroke', '$dispose']);
+export const CAIRO_ALLOWED = new Set(['setOperator', 'paint', 'newPath', 'moveTo', 'lineTo', 'closePath', 'setSourceRGBA', 'fill', 'setLineWidth', 'stroke', '$dispose', 'arc']);
 export const stats = { cairoCalls: 0, repaints: 0, actorsCreated: 0, actorsDestroyed: 0 };
 
 class Base {
@@ -23,6 +23,8 @@ class Base {
     set_position(x, y) { this.x = x; this.y = y; }
     set_translation(x, y, z) { if (![x, y, z].every(Number.isFinite)) throw new Error(`bad translation ${x},${y},${z}`); this.tx = x; this.ty = y; }
     set_style(s) { this.style = s; }
+    set_scale(x, y) { this.sx = x; this.sy = y; }
+    set_pivot_point() {}
     get_transformed_position() { return this.posOverride ?? [this.x, this.y]; }
     get_transformed_size() { return [this.width, this.height]; }
     connect(sig, fn) { (this._handlers[sig] ??= []).push(fn); return 1; }

@@ -4,7 +4,7 @@ const { Overlay } = await import('../extension/overlay.js');
 
 const assert = (c, m) => { if (!c) { console.error('FAIL:', m); process.exit(1); } };
 const settings = M.makeSettings({
-    enabled: true, intensity: 'steady', density: 1, 'flake-size': 1, wind: 1, accumulate: true, 'accumulation-speed': 3,
+    enabled: true, season: 'winter', intensity: 'steady', density: 1, 'flake-size': 1, wind: 1, accumulate: true, 'accumulation-speed': 3,
     melt: false, 'ground-snow': true, 'ground-depth': 24, 'window-snow': true, 'dock-snow': true, 'ledge-depth': 12,
     'cursor-interaction': true, 'behind-windows': false, 'hide-on-fullscreen': true, fps: 30,
 });

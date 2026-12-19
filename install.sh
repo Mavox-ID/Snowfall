@@ -25,9 +25,10 @@ else
     warn "If the extension fails to load: sudo pacman -S glib2 (or glib2-devel) and run install.sh again."
 fi
 
-say "Installing the snowfall command into $BIN"
-install -Dm755 "$SRC/snowfall" "$BIN/snowfall"
-case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN is not in PATH — add it to ~/.bashrc / ~/.zshrc so the snowfall command works." ;; esac
+say "Installing the seasons command into $BIN"
+install -Dm755 "$SRC/seasons" "$BIN/seasons"
+rm -f "$BIN/snowfall"
+case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN is not in PATH — add it to ~/.bashrc / ~/.zshrc so the seasons command works." ;; esac
 
 if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
     say "Enabling autostart"
@@ -49,10 +50,10 @@ fi
 echo
 say "Done."
 if gnome-extensions info "$UUID" >/dev/null 2>&1; then
-    echo "    The shell already sees the extension - snow should start right away."
+    echo "    The shell already sees the extension - the effects should start right away."
 else
     echo "    On Wayland the shell cannot rescan extensions on the fly (Alt+F2 → r does not work)."
-    echo "    Log out and back in once - snow will start by itself (autostart is already set up)."
+    echo "    Log out and back in once - the effects will start by itself (autostart is already set up)."
 fi
-echo "    Control:  snowfall help   ·   Super+Alt+S toggles snow   ·   Super+Alt+C sweeps it away"
-echo "    Logs:     journalctl -f -o cat /usr/bin/gnome-shell | grep -i snowfall"
+echo "    Control:  seasons help   ·   Super+Alt+S toggles the effects   ·   Super+Alt+C sweeps everything away"
+echo "    Logs:     journalctl -f -o cat /usr/bin/gnome-shell | grep -i seasons"

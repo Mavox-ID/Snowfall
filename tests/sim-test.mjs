@@ -1,4 +1,4 @@
-import { SnowSim, COL_W } from '../extension/sim.js';
+import { SeasonSim as SnowSim, COL_W } from '../extension/sim.js';
 
 let seed = 12345;
 const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);

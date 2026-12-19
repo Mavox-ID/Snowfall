@@ -1,4 +1,3 @@
-// Snowfall - snow on your GNOME Shell desktop
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -10,26 +9,55 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {Overlay} from './overlay.js';
 
+const SEASON_ITEMS = [
+    ['auto', 'Automatic (by date)'],
+    ['winter', 'Winter'],
+    ['autumn', 'Autumn'],
+    ['spring', 'Spring'],
+    ['summer', 'Summer'],
+];
+
+const SEASON_ICONS = {
+    winter: 'weather-snow-symbolic',
+    autumn: 'weather-windy-symbolic',
+    spring: 'weather-showers-symbolic',
+    summer: 'weather-clear-symbolic',
+};
+
 const LEVELS = [
-    ['off', 'No snow'],
+    ['off', 'Off'],
     ['light', 'Light'],
     ['steady', 'Steady'],
     ['heavy', 'Heavy'],
     ['variable', 'Variable'],
 ];
 
-const SnowIndicator = GObject.registerClass(
-class SnowIndicator extends PanelMenu.Button {
+const SeasonsIndicator = GObject.registerClass(
+class SeasonsIndicator extends PanelMenu.Button {
     _init(extension, settings, overlay) {
-        super._init(0.0, 'Snowfall', false);
+        super._init(0.0, 'Seasons', false);
         this._settings = settings;
+        this._overlay = overlay;
 
         this._icon = new St.Icon({icon_name: 'weather-snow-symbolic', style_class: 'system-status-icon'});
         this.add_child(this._icon);
 
-        this._toggle = new PopupMenu.PopupSwitchMenuItem('Snowfall', settings.get_boolean('enabled'));
+        this._toggle = new PopupMenu.PopupSwitchMenuItem('Seasons', settings.get_boolean('enabled'));
         this._toggle.connect('toggled', (_item, state) => settings.set_boolean('enabled', state));
         this.menu.addMenuItem(this._toggle);
+
+        const seasonSub = new PopupMenu.PopupSubMenuMenuItem('Season');
+        this._seasonItems = new Map();
+        for (const [id, label] of SEASON_ITEMS) {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.connect('activate', () => {
+                settings.set_string('season', id);
+                settings.set_boolean('enabled', true);
+            });
+            seasonSub.menu.addMenuItem(item);
+            this._seasonItems.set(id, item);
+        }
+        this.menu.addMenuItem(seasonSub);
 
         const sub = new PopupMenu.PopupSubMenuMenuItem('Intensity');
         this._levelItems = new Map();
@@ -44,17 +72,17 @@ class SnowIndicator extends PanelMenu.Button {
         }
         this.menu.addMenuItem(sub);
 
-        this._accumulate = new PopupMenu.PopupSwitchMenuItem('Accumulate drifts', settings.get_boolean('accumulate'));
+        this._accumulate = new PopupMenu.PopupSwitchMenuItem('Pile up', settings.get_boolean('accumulate'));
         this._accumulate.connect('toggled', (_item, state) => settings.set_boolean('accumulate', state));
         this.menu.addMenuItem(this._accumulate);
 
-        this._melt = new PopupMenu.PopupSwitchMenuItem('Melt', settings.get_boolean('melt'));
+        this._melt = new PopupMenu.PopupSwitchMenuItem('Melt and dry out', settings.get_boolean('melt'));
         this._melt.connect('toggled', (_item, state) => settings.set_boolean('melt', state));
         this.menu.addMenuItem(this._melt);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        const clear = new PopupMenu.PopupMenuItem('Sweep away all snow');
+        const clear = new PopupMenu.PopupMenuItem('Sweep everything away');
         clear.connect('activate', () => overlay.clear());
         this.menu.addMenuItem(clear);
 
@@ -76,14 +104,19 @@ class SnowIndicator extends PanelMenu.Button {
         this._melt.setToggleState(s.get_boolean('melt'));
         for (const [id, item] of this._levelItems)
             item.setOrnament(id === level ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        const chosen = s.get_string('season');
+        for (const [id, item] of this._seasonItems)
+            item.setOrnament(id === chosen ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        this._icon.icon_name = SEASON_ICONS[this._overlay.season] ?? SEASON_ICONS.winter;
         this._icon.opacity = on && level !== 'off' ? 255 : 110;
     }
 });
 
-export default class SnowfallExtension extends Extension {
+export default class SeasonsExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._overlay = new Overlay(this._settings);
+        this._overlay.onSeasonChange = () => this._indicator?._sync();
         this._overlay.enable();
 
         this._indicator = null;
@@ -108,6 +141,7 @@ export default class SnowfallExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
 
+        if (this._overlay) this._overlay.onSeasonChange = null;
         this._overlay?.disable();
         this._overlay = null;
         this._settings = null;
@@ -116,7 +150,7 @@ export default class SnowfallExtension extends Extension {
     _syncIndicator() {
         const want = this._settings.get_boolean('show-indicator');
         if (want && !this._indicator) {
-            this._indicator = new SnowIndicator(this, this._settings, this._overlay);
+            this._indicator = new SeasonsIndicator(this, this._settings, this._overlay);
             Main.panel.addToStatusArea(this.uuid, this._indicator);
         } else if (!want && this._indicator) {
             this._indicator.destroy();
